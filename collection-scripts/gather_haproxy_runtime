@@ -1,0 +1,108 @@
+#!/bin/bash
+#
+# Collect HAProxy runtime connection counters from OpenShift router pods
+# (CurrConns / Maxconn) via the stats unix socket. Complements
+# gather_haproxy_config, which only copies the static haproxy.config.
+#
+# Scope: openshift-ingress / IngressController pods only — platform control
+# plane, not customer workload namespaces.
+#
+# Output (alongside gather_haproxy_config layout):
+#   ingress_controllers/<ic>/<pod>/haproxy_show_info.txt
+#   ingress_controllers/haproxy_runtime_summary.tsv
+#
+
+BASE_COLLECTION_PATH="${BASE_COLLECTION_PATH:-must-gather}"
+HAPROXY_RUNTIME_PATH="${OUT:-${BASE_COLLECTION_PATH}/ingress_controllers}"
+NS="openshift-ingress"
+SOCK_PRIMARY="/var/lib/haproxy/run/haproxy.sock"
+SOCK_ALT="/var/lib/haproxy/stats"
+EXEC_TIMEOUT="${HAPROXY_RUNTIME_EXEC_TIMEOUT:-120}"
+
+mkdir -p "${HAPROXY_RUNTIME_PATH}"
+
+if ! oc get ns "${NS}" -o name >/dev/null 2>&1; then
+	echo "INFO: namespace ${NS} not found, skipping HAProxy runtime collection"
+	exit 0
+fi
+
+mapfile -t ICS < <(oc get ingresscontroller -n openshift-ingress-operator --no-headers -o custom-columns=":metadata.name" 2>/dev/null | sort -u)
+if [[ ${#ICS[@]} -eq 0 ]]; then
+	echo "INFO: no IngressControllers found, skipping HAProxy runtime collection"
+	exit 0
+fi
+
+summary="${HAPROXY_RUNTIME_PATH}/haproxy_runtime_summary.tsv"
+printf '%s\n' "# ingress_controller	pod	currconns	maxconn	utilization_pct	source" >"${summary}"
+
+_collect_show_info() {
+	local pod="$1"
+	# Prefer socat UNIX-CONNECT; bare socket paths can block. Fall back to nc -U.
+	timeout "${EXEC_TIMEOUT}" oc -n "${NS}" exec "${pod}" -- /bin/bash -c "
+set +e
+for sock in '${SOCK_PRIMARY}' '${SOCK_ALT}'; do
+  if [[ -S \"\${sock}\" ]]; then
+    if command -v socat >/dev/null 2>&1; then
+      echo 'show info' | socat stdio UNIX-CONNECT:\"\${sock}\" 2>/dev/null && exit 0
+      echo 'show info' | socat stdio unix-connect:\"\${sock}\" 2>/dev/null && exit 0
+    fi
+    if command -v nc >/dev/null 2>&1; then
+      echo 'show info' | nc -U \"\${sock}\" 2>/dev/null && exit 0
+    fi
+  fi
+done
+echo 'ERROR: unable to query HAProxy stats socket (tried ${SOCK_PRIMARY} and ${SOCK_ALT})'
+exit 1
+"
+}
+
+collected=0
+skipped=0
+for ic in "${ICS[@]}"; do
+	[[ -z "${ic}" ]] && continue
+	mapfile -t PODS < <(
+		oc get pods -n "${NS}" --no-headers \
+			-o custom-columns=":metadata.name" \
+			--selector "ingresscontroller.operator.openshift.io/deployment-ingresscontroller=${ic}" 2>/dev/null | sort -u
+	)
+	if [[ ${#PODS[@]} -eq 0 ]]; then
+		echo "INFO: no router pods for IngressController ${ic}"
+		continue
+	fi
+
+	for pod in "${PODS[@]}"; do
+		[[ -z "${pod}" ]] && continue
+		pod_dir="${HAPROXY_RUNTIME_PATH}/${ic}/${pod}"
+		mkdir -p "${pod_dir}"
+		out="${pod_dir}/haproxy_show_info.txt"
+
+		ready=$(oc -n "${NS}" get pod "${pod}" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
+		if [[ "${ready}" != "True" ]]; then
+			echo "INFO: pod ${pod} is not Ready, skipping oc exec"
+			echo "ERROR: pod not Ready at collection time" >"${out}"
+			printf '%s\t%s\t\t\t\t%s\n' "${ic}" "${pod}" "pod_not_ready" >>"${summary}"
+			skipped=$((skipped + 1))
+			continue
+		fi
+
+		echo "INFO: collecting HAProxy show info from ${ic}/${pod}"
+		if ! _collect_show_info "${pod}" >"${out}" 2>&1; then
+			echo "WARN: failed show info on ${pod}"
+			printf '%s\t%s\t\t\t\t%s\n' "${ic}" "${pod}" "show_info_failed" >>"${summary}"
+			skipped=$((skipped + 1))
+			continue
+		fi
+
+		curr=$(awk -F: '/^CurrConns:/ {gsub(/[[:space:]]/,"",$2); print $2; exit}' "${out}")
+		maxc=$(awk -F: '/^Maxconn:/ || /^MaxConn:/ {gsub(/[[:space:]]/,"",$2); print $2; exit}' "${out}")
+		util=""
+		if [[ "${curr}" =~ ^[0-9]+$ && "${maxc}" =~ ^[0-9]+$ && "${maxc}" -gt 0 ]]; then
+			util=$(awk -v c="${curr}" -v m="${maxc}" 'BEGIN { printf "%.1f", (c * 100.0) / m }')
+		fi
+		printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${ic}" "${pod}" "${curr}" "${maxc}" "${util}" "show_info" >>"${summary}"
+		collected=$((collected + 1))
+	done
+done
+
+echo "INFO: HAProxy runtime collection complete (collected=${collected} skipped=${skipped})"
+sync
