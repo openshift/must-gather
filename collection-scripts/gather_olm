@@ -4,5 +4,39 @@
 source "$(dirname "$0")/common.sh"
 get_log_collection_args
 
+# Existing OLM inspect.
 # shellcheck disable=SC2086
 oc adm inspect ${log_collection_args} --dest-dir=must-gather -A olm
+
+# Explicit OperatorGroups for platform operator namespaces (openshift-*).
+# Customer / tenant namespaces are intentionally skipped — this collects OLM
+# install metadata for platform/layered operators only (ODFRFE-208).
+#
+# Layout (oc adm inspect):
+#   namespaces/<ns>/operators.coreos.com/operatorgroups/
+
+echo "INFO: Gathering OperatorGroups in openshift-* namespaces"
+mapfile -t OG_NS < <(
+	oc get operatorgroups.operators.coreos.com -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' 2>/dev/null \
+		| awk '/^openshift-/ {print}' | sort -u
+)
+
+if [[ ${#OG_NS[@]} -eq 0 ]]; then
+	echo "INFO: no OperatorGroups in openshift-* namespaces"
+	sync
+	exit 0
+fi
+
+pids=()
+for ns in "${OG_NS[@]}"; do
+	[[ -z "${ns}" ]] && continue
+	# shellcheck disable=SC2086
+	oc adm inspect ${log_collection_args} --dest-dir=must-gather \
+		operatorgroups.operators.coreos.com -n "${ns}" &
+	pids+=($!)
+done
+echo "INFO: Waiting for OperatorGroup inspect to complete..."
+wait "${pids[@]}"
+echo "INFO: OperatorGroup collection complete."
+
+sync
